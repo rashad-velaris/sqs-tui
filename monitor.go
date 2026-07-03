@@ -190,44 +190,6 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 					m.msgInput.Focus()
 				}
 				return m, nil
-			case "shift+enter": // Universal broadcast key: completely safe from terminal modifiers
-				textPayload := m.msgInput.Value()
-				if strings.TrimSpace(textPayload) == "" {
-					m.addNotification("警告: Cannot send an empty text message.")
-					return m, nil
-				}
-
-				m.loading = true
-				m.addNotification("Sending payload...")
-
-				inputPayload := &sqs.SendMessageInput{
-					QueueUrl:    aws.String(m.queueURL),
-					MessageBody: aws.String(textPayload),
-				}
-
-				if strings.HasSuffix(m.queueURL, ".fifo") {
-					gID := m.groupIdInput.Value()
-					dID := m.dedupIdInput.Value()
-
-					if gID == "" {
-						gID = "group-" + pseudoUUID()
-					}
-					if dID == "" {
-						dID = "dedup-" + pseudoUUID()
-					}
-
-					inputPayload.MessageGroupId = aws.String(gID)
-					inputPayload.MessageDeduplicationId = aws.String(dID)
-				}
-
-				return m, tea.Batch(m.spinner.Tick, func() tea.Msg {
-					_, err := m.sqsClient.SendMessage(context.Background(), inputPayload)
-					if err != nil {
-						return fmt.Sprintf("❌ Send Failed: %v", err)
-					}
-					return "✅ Dispatched message successfully!"
-				})
-
 			case "shift+tab": // Dispatch current multi-line string payload bundle
 				textPayload := m.msgInput.Value()
 				if strings.TrimSpace(textPayload) == "" {
@@ -411,7 +373,7 @@ func (m monitorModel) View() string {
 		}
 	}
 
-	navigationHelp := "\n" + shortcutHelpStyle.Render("⌨️ Navigation: [i] Type Payload  •  [Tab] Shift Fields  •  [F5] Send Message  •  [Esc] Normal Dashboard View")
+	navigationHelp := "\n" + shortcutHelpStyle.Render("⌨️ Navigation: [i] Type Payload  •  [Tab] Shift Fields  •  [Shift+Tab] Send Message  •  [Esc] Normal Dashboard View")
 
 	return docStyle.Render(lipgloss.JoinVertical(lipgloss.Top, dashBox, "---", msgBox, statusLine, navigationHelp))
 }
