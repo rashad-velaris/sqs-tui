@@ -141,7 +141,7 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 			}
 			return m, nil
 
-		case "ctrl+shift+m":
+		case "ctrl+g": // Replaces ctrl+shift+m to bypass terminal key-mapping bugs
 			if m.focusedPane == focusMsgBody {
 				m.focusedPane = focusGroupID
 				m.msgInput.Blur()
@@ -363,7 +363,7 @@ func (m monitorModel) View() string {
 		}
 	}
 
-	navigationHelp := "\n" + shortcutHelpStyle.Render("🔄 [Shift+Tab] Switch Window  •  [Ctrl+Shift+M] Navigate Input Boxes  •  [Tab] Shift Fields")
+	navigationHelp := "\n" + shortcutHelpStyle.Render("🔄 [Shift+Tab] Switch Window  •  [Ctrl+g] Navigate Input Boxes  •  [Tab] Shift Fields")
 
 	return docStyle.Render(lipgloss.JoinVertical(lipgloss.Top, dashBox, "---", msgBox, statusLine, navigationHelp))
 }
