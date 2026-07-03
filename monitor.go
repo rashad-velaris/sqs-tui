@@ -12,6 +12,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
 	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -50,26 +51,30 @@ type monitorModel struct {
 
 	// Inputs & Panes
 	focusedPane  focusArea
-	msgInput     textinput.Model
+	msgInput     textarea.Model // Upgraded from textinput to textarea
 	groupIdInput textinput.Model
 	dedupIdInput textinput.Model
 }
 
 func initialMonitorModel(url string, client *sqs.Client, profile string) monitorModel {
-	ti := textinput.New()
-	ti.Placeholder = "Type message payload here... (Press Enter to send)"
-	ti.CharLimit = 1024
-	ti.Width = 60
+	// Initialize the auto-wrapping multi-line textarea
+	ta := textarea.New()
+	ta.Placeholder = "Type message payload here... (Press Enter to send)"
+	ta.CharLimit = 4096
+	ta.SetWidth(65)
+	ta.SetHeight(5)                                  // Allocates 5 rows of typing workspace
+	ta.FocusedStyle.CursorLine = lipgloss.NewStyle() // Keeps background clean on active line
 
 	gID := textinput.New()
 	gID.Placeholder = "Auto-generated UUID if blank"
+	gID.Prompt = ""
 	gID.Width = 30
 
 	dID := textinput.New()
 	dID.Placeholder = "Auto-generated UUID if blank"
+	dID.Prompt = ""
 	dID.Width = 30
 
-	// Set up a nice dots spinner for processing animations
 	s := spinner.New()
 	s.Spinner = spinner.Dot
 	s.Style = lipgloss.NewStyle().Foreground(lipgloss.Color("205"))
@@ -79,7 +84,7 @@ func initialMonitorModel(url string, client *sqs.Client, profile string) monitor
 		sqsClient:     client,
 		profile:       profile,
 		focusedPane:   focusMonitor,
-		msgInput:      ti,
+		msgInput:      ta,
 		groupIdInput:  gID,
 		dedupIdInput:  dID,
 		spinner:       s,
@@ -91,11 +96,8 @@ func doTick() tea.Cmd {
 	return tea.Tick(2*time.Second, func(t time.Time) tea.Msg { return tickMsg(t) })
 }
 
-// Automatically triggers a clear notification message after 3 seconds
 func delayClearStatus() tea.Cmd {
-	return tea.Tick(3*time.Second, func(time.Time) tea.Msg {
-		return clearStatusMsg{}
-	})
+	return tea.Tick(3*time.Second, func(time.Time) tea.Msg { return clearStatusMsg{} })
 }
 
 func pseudoUUID() string {
@@ -104,7 +106,6 @@ func pseudoUUID() string {
 	return hex.EncodeToString(b)
 }
 
-// Appends a fresh notification line while keeping the total history to the last 3 items
 func (m *monitorModel) addNotification(msg string) {
 	m.notifications = append(m.notifications, fmt.Sprintf("[%s] %s", time.Now().Format("15:04:05"), msg))
 	if len(m.notifications) > 3 {
@@ -124,6 +125,13 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 		}
 
 	case tea.KeyMsg:
+		// Intercept the clear hotkey combo first before doing anything else
+		if msg.String() == "ctrl+shift+c" {
+			m.msgInput.SetValue("")
+			m.addNotification("🧹 Message payload text cleared.")
+			return m, delayClearStatus()
+		}
+
 		switch msg.String() {
 		case "esc":
 			m.backToStack = true
@@ -141,11 +149,12 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 			}
 			return m, nil
 
-		case "ctrl+g": // Replaces ctrl+shift+m to bypass terminal key-mapping bugs
+		case "ctrl+g":
 			if m.focusedPane == focusMsgBody {
 				m.focusedPane = focusGroupID
 				m.msgInput.Blur()
 				m.groupIdInput.Focus()
+				m.dedupIdInput.Blur()
 			} else if m.focusedPane == focusGroupID || m.focusedPane == focusDedupID {
 				m.focusedPane = focusMsgBody
 				m.groupIdInput.Blur()
@@ -168,13 +177,13 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 			}
 		}
 
-		// Operational actions only when looking at the main metrics pane
+		// Dashboard metric controls
 		if m.focusedPane == focusMonitor {
 			switch msg.String() {
 			case "b":
 				m.backToStack = true
 				return m, nil
-			case "c": // Clear notifications manually
+			case "c":
 				m.notifications = []string{}
 				return m, nil
 			case "r":
@@ -194,11 +203,11 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 			}
 		}
 
-		// Enforce strict enter constraints for messaging output
+		// Enforce Enter submission limits on the Textarea component
 		if m.focusedPane == focusMsgBody && msg.String() == "enter" {
 			textPayload := m.msgInput.Value()
 			if strings.TrimSpace(textPayload) == "" {
-				m.addNotification("实时警告: Cannot send an empty text message.")
+				m.addNotification("警告: Cannot send an empty text message.")
 				return m, nil
 			}
 
@@ -234,7 +243,7 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 			})
 		}
 
-	case string: // Capture our custom dynamic operation responses
+	case string:
 		m.loading = false
 		m.addNotification(msg)
 		if msg == "✅ Dispatched message successfully!" {
@@ -243,18 +252,15 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 		return m, tea.Batch(m.fetchStatsCmd(), delayClearStatus())
 
 	case clearStatusMsg:
-		// Drop the oldest notification if any exist
 		if len(m.notifications) > 0 {
 			m.notifications = m.notifications[1:]
 		}
-		// If notifications still exist, keep clearing them sequentially
 		if len(m.notifications) > 0 {
 			return m, delayClearStatus()
 		}
 		return m, nil
 
 	case tickMsg:
-		// Background pull logic (silent)
 		if !m.loading {
 			return m, tea.Batch(m.fetchStatsCmd(), doTick())
 		}
@@ -270,7 +276,7 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 		return m, nil
 	}
 
-	// Route text updates contextually
+	// Route structural key typing updates down to focused bubbles
 	if m.focusedPane == focusMsgBody {
 		m.msgInput, cmd = m.msgInput.Update(msg)
 		cmds = append(cmds, cmd)
@@ -311,7 +317,7 @@ func (m monitorModel) View() string {
 	parts := strings.Split(m.queueURL, "/")
 	name := parts[len(parts)-1]
 
-	// 1. ORIGINAL DASHBOARD VIEW
+	// 1. DASHBOARD BOX VIEW
 	var dashContent string
 	if m.focusedPane == focusMonitor {
 		dashContent += fmt.Sprintf("📊 Monitoring Queue: %s [ACTIVE]\n", statusStyle.Render(name))
@@ -330,14 +336,27 @@ func (m monitorModel) View() string {
 		dashBox = blurredStyle.Render(dashContent)
 	}
 
-	// 2. LOWER SPLIT WINDOW FOR SENDING MESSAGES
+	// 2. TEXTAREA SPLIT EDIT WINDOW WITH AUTOMATIC TEXT WRAPPING
 	msgContent := "✉️ SEND NEW MESSAGE\n" + m.msgInput.View() + "\n"
 
 	isFifo := strings.HasSuffix(m.queueURL, ".fifo")
 	var metaContent string
 	if isFifo {
-		metaContent = fmt.Sprintf("\n⚙️ FIFO Fields: Group ID: %s  |  Deduplication ID: %s",
-			m.groupIdInput.View(), m.dedupIdInput.View())
+		activeLabelStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("255")).Bold(true)
+		mutedLabelStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
+
+		groupLabel := mutedLabelStyle.Render("Group ID: > ")
+		dedupLabel := mutedLabelStyle.Render("Deduplication ID: > ")
+
+		if m.focusedPane == focusGroupID {
+			groupLabel = activeLabelStyle.Render("Group ID: > ")
+		} else if m.focusedPane == focusDedupID {
+			dedupLabel = activeLabelStyle.Render("Deduplication ID: > ")
+		}
+
+		metaContent = fmt.Sprintf("\n⚙️ FIFO Fields: %s%s  |  %s%s",
+			groupLabel, m.groupIdInput.View(),
+			dedupLabel, m.dedupIdInput.View())
 	} else {
 		metaContent = "\n⚙️ (FIFO parameters disabled: Queue type is Standard)"
 	}
@@ -348,7 +367,7 @@ func (m monitorModel) View() string {
 		msgBox = focusedStyle.Render(msgContent)
 	}
 
-	// 3. ANIMATED STATUS PANELS & SYSTEM LOG STACK
+	// 3. SYSTEM ACTIVITY & TRACKING FOOTER
 	var statusLine string
 	if m.loading {
 		statusLine = fmt.Sprintf("\n⚙️ Processing %s\n", m.spinner.View())
@@ -363,7 +382,7 @@ func (m monitorModel) View() string {
 		}
 	}
 
-	navigationHelp := "\n" + shortcutHelpStyle.Render("🔄 [Shift+Tab] Switch Window  •  [Ctrl+g] Navigate Input Boxes  •  [Tab] Shift Fields")
+	navigationHelp := "\n" + shortcutHelpStyle.Render("🔄 [Shift+Tab] Switch Window  •  [Ctrl+Shift+C] Clear Msg Block  •  [Ctrl+g] Navigate Input Boxes  •  [Tab] Shift Fields")
 
 	return docStyle.Render(lipgloss.JoinVertical(lipgloss.Top, dashBox, "---", msgBox, statusLine, navigationHelp))
 }
