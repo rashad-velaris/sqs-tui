@@ -11,6 +11,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/aws-sdk-go-v2/service/sqs/types"
+	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -25,7 +26,10 @@ const (
 	focusDedupID
 )
 
-type tickMsg time.Time
+type (
+	tickMsg        time.Time
+	clearStatusMsg struct{}
+)
 
 type queueMetrics struct {
 	visible, inFlight, delayed string
@@ -33,12 +37,16 @@ type queueMetrics struct {
 }
 
 type monitorModel struct {
-	queueURL      string
-	sqsClient     *sqs.Client
-	profile       string
-	metrics       queueMetrics
-	statusMessage string
-	backToStack   bool
+	queueURL    string
+	sqsClient   *sqs.Client
+	profile     string
+	metrics     queueMetrics
+	backToStack bool
+
+	// Notifications & Animation
+	notifications []string
+	loading       bool
+	spinner       spinner.Model
 
 	// Inputs & Panes
 	focusedPane  focusArea
@@ -61,19 +69,33 @@ func initialMonitorModel(url string, client *sqs.Client, profile string) monitor
 	dID.Placeholder = "Auto-generated UUID if blank"
 	dID.Width = 30
 
+	// Set up a nice dots spinner for processing animations
+	s := spinner.New()
+	s.Spinner = spinner.Dot
+	s.Style = lipgloss.NewStyle().Foreground(lipgloss.Color("205"))
+
 	return monitorModel{
-		queueURL:     url,
-		sqsClient:    client,
-		profile:      profile,
-		focusedPane:  focusMonitor,
-		msgInput:     ti,
-		groupIdInput: gID,
-		dedupIdInput: dID,
+		queueURL:      url,
+		sqsClient:     client,
+		profile:       profile,
+		focusedPane:   focusMonitor,
+		msgInput:      ti,
+		groupIdInput:  gID,
+		dedupIdInput:  dID,
+		spinner:       s,
+		notifications: []string{"System initialized. Monitoring active."},
 	}
 }
 
 func doTick() tea.Cmd {
 	return tea.Tick(2*time.Second, func(t time.Time) tea.Msg { return tickMsg(t) })
+}
+
+// Automatically triggers a clear notification message after 3 seconds
+func delayClearStatus() tea.Cmd {
+	return tea.Tick(3*time.Second, func(time.Time) tea.Msg {
+		return clearStatusMsg{}
+	})
 }
 
 func pseudoUUID() string {
@@ -82,13 +104,26 @@ func pseudoUUID() string {
 	return hex.EncodeToString(b)
 }
 
+// Appends a fresh notification line while keeping the total history to the last 3 items
+func (m *monitorModel) addNotification(msg string) {
+	m.notifications = append(m.notifications, fmt.Sprintf("[%s] %s", time.Now().Format("15:04:05"), msg))
+	if len(m.notifications) > 3 {
+		m.notifications = m.notifications[len(m.notifications)-3:]
+	}
+}
+
 func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 	var cmd tea.Cmd
 	var cmds []tea.Cmd
 
 	switch msg := msg.(type) {
+	case spinner.TickMsg:
+		if m.loading {
+			m.spinner, cmd = m.spinner.Update(msg)
+			return m, cmd
+		}
+
 	case tea.KeyMsg:
-		// Handle navigation key inputs explicitly first
 		switch msg.String() {
 		case "esc":
 			m.backToStack = true
@@ -133,33 +168,42 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 			}
 		}
 
-		// Mode Actions: Only when Dashboard is selected
+		// Operational actions only when looking at the main metrics pane
 		if m.focusedPane == focusMonitor {
 			switch msg.String() {
 			case "b":
 				m.backToStack = true
 				return m, nil
-			case "r":
-				m.statusMessage = "Manual update requested..."
-				return m, m.fetchStatsCmd()
-			case "p":
-				_, err := m.sqsClient.PurgeQueue(context.Background(), &sqs.PurgeQueueInput{QueueUrl: aws.String(m.queueURL)})
-				if err != nil {
-					m.statusMessage = fmt.Sprintf("❌ Purge Failed: %v", err)
-				} else {
-					m.statusMessage = "✅ Purge requested successfully!"
-				}
+			case "c": // Clear notifications manually
+				m.notifications = []string{}
 				return m, nil
+			case "r":
+				m.loading = true
+				m.addNotification("Manual update requested...")
+				return m, tea.Batch(m.spinner.Tick, m.fetchStatsCmd())
+			case "p":
+				m.loading = true
+				m.addNotification("Purge execution requested...")
+				return m, tea.Batch(m.spinner.Tick, func() tea.Msg {
+					_, err := m.sqsClient.PurgeQueue(context.Background(), &sqs.PurgeQueueInput{QueueUrl: aws.String(m.queueURL)})
+					if err != nil {
+						return fmt.Sprintf("❌ Purge Failed: %v", err)
+					}
+					return "✅ Queue purge successful!"
+				})
 			}
 		}
 
-		// STRIKT ENTER EVALUATION: Send action only executed on literal Enter key
+		// Enforce strict enter constraints for messaging output
 		if m.focusedPane == focusMsgBody && msg.String() == "enter" {
 			textPayload := m.msgInput.Value()
 			if strings.TrimSpace(textPayload) == "" {
-				m.statusMessage = "⚠️ Cannot send an empty text message."
+				m.addNotification("实时警告: Cannot send an empty text message.")
 				return m, nil
 			}
+
+			m.loading = true
+			m.addNotification("Sending payload...")
 
 			inputPayload := &sqs.SendMessageInput{
 				QueueUrl:    aws.String(m.queueURL),
@@ -181,25 +225,52 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 				inputPayload.MessageDeduplicationId = aws.String(dID)
 			}
 
-			_, err := m.sqsClient.SendMessage(context.Background(), inputPayload)
-			if err != nil {
-				m.statusMessage = fmt.Sprintf("❌ Send Failed: %v", err)
-			} else {
-				m.statusMessage = "✅ Dispatched message successfully!"
-				m.msgInput.SetValue("")
-			}
-			return m, m.fetchStatsCmd()
+			return m, tea.Batch(m.spinner.Tick, func() tea.Msg {
+				_, err := m.sqsClient.SendMessage(context.Background(), inputPayload)
+				if err != nil {
+					return fmt.Sprintf("❌ Send Failed: %v", err)
+				}
+				return "✅ Dispatched message successfully!"
+			})
 		}
 
+	case string: // Capture our custom dynamic operation responses
+		m.loading = false
+		m.addNotification(msg)
+		if msg == "✅ Dispatched message successfully!" {
+			m.msgInput.SetValue("")
+		}
+		return m, tea.Batch(m.fetchStatsCmd(), delayClearStatus())
+
+	case clearStatusMsg:
+		// Drop the oldest notification if any exist
+		if len(m.notifications) > 0 {
+			m.notifications = m.notifications[1:]
+		}
+		// If notifications still exist, keep clearing them sequentially
+		if len(m.notifications) > 0 {
+			return m, delayClearStatus()
+		}
+		return m, nil
+
 	case tickMsg:
-		return m, tea.Batch(m.fetchStatsCmd(), doTick())
+		// Background pull logic (silent)
+		if !m.loading {
+			return m, tea.Batch(m.fetchStatsCmd(), doTick())
+		}
+		return m, doTick()
 
 	case queueMetrics:
 		m.metrics = msg
+		if m.loading && m.notifications[len(m.notifications)-1] == fmt.Sprintf("[%s] Manual update requested...", time.Now().Format("15:04:05")) {
+			m.loading = false
+			m.addNotification("📊 Queue metrics updated.")
+			return m, delayClearStatus()
+		}
 		return m, nil
 	}
 
-	// Update text inputs only when they own the operational focus context
+	// Route text updates contextually
 	if m.focusedPane == focusMsgBody {
 		m.msgInput, cmd = m.msgInput.Update(msg)
 		cmds = append(cmds, cmd)
@@ -240,7 +311,7 @@ func (m monitorModel) View() string {
 	parts := strings.Split(m.queueURL, "/")
 	name := parts[len(parts)-1]
 
-	// 1. ORIGINAL DASHBOARD VIEW (Unchanged Layout)
+	// 1. ORIGINAL DASHBOARD VIEW
 	var dashContent string
 	if m.focusedPane == focusMonitor {
 		dashContent += fmt.Sprintf("📊 Monitoring Queue: %s [ACTIVE]\n", statusStyle.Render(name))
@@ -252,14 +323,14 @@ func (m monitorModel) View() string {
 	dashContent += fmt.Sprintf("  ⏳ Messages In-Flight (Processing): %s\n", statusStyle.Render(m.metrics.inFlight))
 	dashContent += fmt.Sprintf("  ⏱️ Messages Delayed:              %s\n\n", m.metrics.delayed)
 	dashContent += fmt.Sprintf("Last Updated: %s\n\n", m.metrics.updatedAt.Format("15:04:05"))
-	dashContent += shortcutHelpStyle.Render("[r] Force Refresh  •  [p] Purge Queue  •  [b/esc] Back to List")
+	dashContent += shortcutHelpStyle.Render("[r] Force Refresh  •  [p] Purge Queue  •  [c] Clear Status Log  •  [b/esc] Back to List")
 
 	dashBox := focusedStyle.Render(dashContent)
 	if m.focusedPane != focusMonitor {
 		dashBox = blurredStyle.Render(dashContent)
 	}
 
-	// 2. THE COMPRESSED LOWER SPLIT WINDOW FOR SENDING MESSAGES
+	// 2. LOWER SPLIT WINDOW FOR SENDING MESSAGES
 	msgContent := "✉️ SEND NEW MESSAGE\n" + m.msgInput.View() + "\n"
 
 	isFifo := strings.HasSuffix(m.queueURL, ".fifo")
@@ -277,12 +348,22 @@ func (m monitorModel) View() string {
 		msgBox = focusedStyle.Render(msgContent)
 	}
 
-	// Logs & Navigation Row View
-	var footerLog string
-	if m.statusMessage != "" {
-		footerLog = fmt.Sprintf("\n🔔 Status: %s", m.statusMessage)
+	// 3. ANIMATED STATUS PANELS & SYSTEM LOG STACK
+	var statusLine string
+	if m.loading {
+		statusLine = fmt.Sprintf("\n⚙️ Processing %s\n", m.spinner.View())
+	} else {
+		statusLine = "\n🟢 System Idle\n"
 	}
+
+	if len(m.notifications) > 0 {
+		statusLine += "\n📋 System Notifications:\n"
+		for _, note := range m.notifications {
+			statusLine += fmt.Sprintf("  %s\n", note)
+		}
+	}
+
 	navigationHelp := "\n" + shortcutHelpStyle.Render("🔄 [Shift+Tab] Switch Window  •  [Ctrl+Shift+M] Navigate Input Boxes  •  [Tab] Shift Fields")
 
-	return docStyle.Render(lipgloss.JoinVertical(lipgloss.Top, dashBox, "---", msgBox, footerLog, navigationHelp))
+	return docStyle.Render(lipgloss.JoinVertical(lipgloss.Top, dashBox, "---", msgBox, statusLine, navigationHelp))
 }
