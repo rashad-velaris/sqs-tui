@@ -51,19 +51,18 @@ type monitorModel struct {
 
 	// Inputs & Panes
 	focusedPane  focusArea
-	msgInput     textarea.Model // Upgraded from textinput to textarea
+	msgInput     textarea.Model
 	groupIdInput textinput.Model
 	dedupIdInput textinput.Model
 }
 
 func initialMonitorModel(url string, client *sqs.Client, profile string) monitorModel {
-	// Initialize the auto-wrapping multi-line textarea
 	ta := textarea.New()
-	ta.Placeholder = "Type message payload here... (Press Enter to send)"
+	ta.Placeholder = "Type message payload here... (Press Enter for a new line)"
 	ta.CharLimit = 4096
 	ta.SetWidth(65)
-	ta.SetHeight(5)                                  // Allocates 5 rows of typing workspace
-	ta.FocusedStyle.CursorLine = lipgloss.NewStyle() // Keeps background clean on active line
+	ta.SetHeight(5)
+	ta.FocusedStyle.CursorLine = lipgloss.NewStyle()
 
 	gID := textinput.New()
 	gID.Placeholder = "Auto-generated UUID if blank"
@@ -125,59 +124,21 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 		}
 
 	case tea.KeyMsg:
-		// Intercept the clear hotkey combo first before doing anything else
-		if msg.String() == "ctrl+shift+c" {
-			m.msgInput.SetValue("")
-			m.addNotification("🧹 Message payload text cleared.")
-			return m, delayClearStatus()
-		}
-
-		switch msg.String() {
-		case "esc":
-			m.backToStack = true
-			return m, nil
-
-		case "shift+tab":
-			if m.focusedPane == focusMonitor {
-				m.focusedPane = focusMsgBody
-				m.msgInput.Focus()
-			} else {
+		// 1. GLOBAL OVERRIDES FOR ESCAPING ACTIVE TYPING FIELDS
+		if msg.String() == "esc" {
+			if m.focusedPane != focusMonitor {
+				// Blur all active fields and return safely to dashboard level
 				m.focusedPane = focusMonitor
 				m.msgInput.Blur()
 				m.groupIdInput.Blur()
 				m.dedupIdInput.Blur()
+				return m, delayClearStatus()
 			}
+			m.backToStack = true
 			return m, nil
-
-		case "ctrl+g":
-			if m.focusedPane == focusMsgBody {
-				m.focusedPane = focusGroupID
-				m.msgInput.Blur()
-				m.groupIdInput.Focus()
-				m.dedupIdInput.Blur()
-			} else if m.focusedPane == focusGroupID || m.focusedPane == focusDedupID {
-				m.focusedPane = focusMsgBody
-				m.groupIdInput.Blur()
-				m.dedupIdInput.Blur()
-				m.msgInput.Focus()
-			}
-			return m, nil
-
-		case "tab":
-			if m.focusedPane == focusGroupID {
-				m.focusedPane = focusDedupID
-				m.groupIdInput.Blur()
-				m.dedupIdInput.Focus()
-				return m, nil
-			} else if m.focusedPane == focusDedupID {
-				m.focusedPane = focusGroupID
-				m.dedupIdInput.Blur()
-				m.groupIdInput.Focus()
-				return m, nil
-			}
 		}
 
-		// Dashboard metric controls
+		// 2. DASHBOARD VIEW CONTROLS (Only fires when metrics are active)
 		if m.focusedPane == focusMonitor {
 			switch msg.String() {
 			case "b":
@@ -190,6 +151,14 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 				m.loading = true
 				m.addNotification("Manual update requested...")
 				return m, tea.Batch(m.spinner.Tick, m.fetchStatsCmd())
+			case "i": // Focus messaging block
+				m.focusedPane = focusMsgBody
+				m.msgInput.Focus()
+				return m, nil
+			case "g": // Jump directly into structural metadata options block
+				m.focusedPane = focusGroupID
+				m.groupIdInput.Focus()
+				return m, nil
 			case "p":
 				m.loading = true
 				m.addNotification("Purge execution requested...")
@@ -203,44 +172,100 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 			}
 		}
 
-		// Enforce Enter submission limits on the Textarea component
-		if m.focusedPane == focusMsgBody && msg.String() == "enter" {
-			textPayload := m.msgInput.Value()
-			if strings.TrimSpace(textPayload) == "" {
-				m.addNotification("警告: Cannot send an empty text message.")
+		// 3. INTERNAL FORM INPUT NAVIGATION CHANNELS
+		if m.focusedPane != focusMonitor {
+			switch msg.String() {
+			case "tab": // Jump down context pathways sequentially
+				if m.focusedPane == focusMsgBody {
+					m.focusedPane = focusGroupID
+					m.msgInput.Blur()
+					m.groupIdInput.Focus()
+				} else if m.focusedPane == focusGroupID {
+					m.focusedPane = focusDedupID
+					m.groupIdInput.Blur()
+					m.dedupIdInput.Focus()
+				} else if m.focusedPane == focusDedupID {
+					m.focusedPane = focusMsgBody
+					m.dedupIdInput.Blur()
+					m.msgInput.Focus()
+				}
 				return m, nil
-			}
-
-			m.loading = true
-			m.addNotification("Sending payload...")
-
-			inputPayload := &sqs.SendMessageInput{
-				QueueUrl:    aws.String(m.queueURL),
-				MessageBody: aws.String(textPayload),
-			}
-
-			if strings.HasSuffix(m.queueURL, ".fifo") {
-				gID := m.groupIdInput.Value()
-				dID := m.dedupIdInput.Value()
-
-				if gID == "" {
-					gID = "group-" + pseudoUUID()
-				}
-				if dID == "" {
-					dID = "dedup-" + pseudoUUID()
+			case "shift+enter": // Universal broadcast key: completely safe from terminal modifiers
+				textPayload := m.msgInput.Value()
+				if strings.TrimSpace(textPayload) == "" {
+					m.addNotification("警告: Cannot send an empty text message.")
+					return m, nil
 				}
 
-				inputPayload.MessageGroupId = aws.String(gID)
-				inputPayload.MessageDeduplicationId = aws.String(dID)
-			}
+				m.loading = true
+				m.addNotification("Sending payload...")
 
-			return m, tea.Batch(m.spinner.Tick, func() tea.Msg {
-				_, err := m.sqsClient.SendMessage(context.Background(), inputPayload)
-				if err != nil {
-					return fmt.Sprintf("❌ Send Failed: %v", err)
+				inputPayload := &sqs.SendMessageInput{
+					QueueUrl:    aws.String(m.queueURL),
+					MessageBody: aws.String(textPayload),
 				}
-				return "✅ Dispatched message successfully!"
-			})
+
+				if strings.HasSuffix(m.queueURL, ".fifo") {
+					gID := m.groupIdInput.Value()
+					dID := m.dedupIdInput.Value()
+
+					if gID == "" {
+						gID = "group-" + pseudoUUID()
+					}
+					if dID == "" {
+						dID = "dedup-" + pseudoUUID()
+					}
+
+					inputPayload.MessageGroupId = aws.String(gID)
+					inputPayload.MessageDeduplicationId = aws.String(dID)
+				}
+
+				return m, tea.Batch(m.spinner.Tick, func() tea.Msg {
+					_, err := m.sqsClient.SendMessage(context.Background(), inputPayload)
+					if err != nil {
+						return fmt.Sprintf("❌ Send Failed: %v", err)
+					}
+					return "✅ Dispatched message successfully!"
+				})
+
+			case "shift+tab": // Dispatch current multi-line string payload bundle
+				textPayload := m.msgInput.Value()
+				if strings.TrimSpace(textPayload) == "" {
+					m.addNotification("警告: Cannot send an empty text message.")
+					return m, nil
+				}
+
+				m.loading = true
+				m.addNotification("Sending payload...")
+
+				inputPayload := &sqs.SendMessageInput{
+					QueueUrl:    aws.String(m.queueURL),
+					MessageBody: aws.String(textPayload),
+				}
+
+				if strings.HasSuffix(m.queueURL, ".fifo") {
+					gID := m.groupIdInput.Value()
+					dID := m.dedupIdInput.Value()
+
+					if gID == "" {
+						gID = "group-" + pseudoUUID()
+					}
+					if dID == "" {
+						dID = "dedup-" + pseudoUUID()
+					}
+
+					inputPayload.MessageGroupId = aws.String(gID)
+					inputPayload.MessageDeduplicationId = aws.String(dID)
+				}
+
+				return m, tea.Batch(m.spinner.Tick, func() tea.Msg {
+					_, err := m.sqsClient.SendMessage(context.Background(), inputPayload)
+					if err != nil {
+						return fmt.Sprintf("❌ Send Failed: %v", err)
+					}
+					return "✅ Dispatched message successfully!"
+				})
+			}
 		}
 
 	case string:
@@ -276,7 +301,7 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 		return m, nil
 	}
 
-	// Route structural key typing updates down to focused bubbles
+	// Dynamic bubble typing tracking loop pipelines
 	if m.focusedPane == focusMsgBody {
 		m.msgInput, cmd = m.msgInput.Update(msg)
 		cmds = append(cmds, cmd)
@@ -320,24 +345,28 @@ func (m monitorModel) View() string {
 	// 1. DASHBOARD BOX VIEW
 	var dashContent string
 	if m.focusedPane == focusMonitor {
-		dashContent += fmt.Sprintf("📊 Monitoring Queue: %s [ACTIVE]\n", statusStyle.Render(name))
+		dashContent += fmt.Sprintf("📊 Monitoring Queue: %s [DASHBOARD VIEW MODE]\n", statusStyle.Render(name))
 	} else {
-		dashContent += fmt.Sprintf("📊 Monitoring Queue: %s\n", statusStyle.Render(name))
+		dashContent += fmt.Sprintf("📊 Monitoring Queue: %s [TYPING INPUT MODE]\n", statusStyle.Render(name))
 	}
 	dashContent += fmt.Sprintf("%s\n\n", shortcutHelpStyle.Render(m.queueURL))
 	dashContent += fmt.Sprintf("  📥 Messages Available (Visible):  %s\n", successStyle.Render(m.metrics.visible))
 	dashContent += fmt.Sprintf("  ⏳ Messages In-Flight (Processing): %s\n", statusStyle.Render(m.metrics.inFlight))
 	dashContent += fmt.Sprintf("  ⏱️ Messages Delayed:              %s\n\n", m.metrics.delayed)
 	dashContent += fmt.Sprintf("Last Updated: %s\n\n", m.metrics.updatedAt.Format("15:04:05"))
-	dashContent += shortcutHelpStyle.Render("[r] Force Refresh  •  [p] Purge Queue  •  [c] Clear Status Log  •  [b/esc] Back to List")
+	dashContent += shortcutHelpStyle.Render("[r] Force Refresh  •  [p] Purge Queue  •  [i] Type Message  •  [g] Focus FIFO Fields  •  [b] Back")
 
 	dashBox := focusedStyle.Render(dashContent)
 	if m.focusedPane != focusMonitor {
 		dashBox = blurredStyle.Render(dashContent)
 	}
 
-	// 2. TEXTAREA SPLIT EDIT WINDOW WITH AUTOMATIC TEXT WRAPPING
-	msgContent := "✉️ SEND NEW MESSAGE\n" + m.msgInput.View() + "\n"
+	// 2. STYLED TEXTAREA VIEW
+	headerStyle := lipgloss.NewStyle().Bold(true).MarginBottom(1)
+	textAreaWrapper := lipgloss.NewStyle().MarginTop(1).MarginBottom(1)
+
+	msgContent := headerStyle.Render("✉️ SEND NEW MESSAGE") + "\n" +
+		textAreaWrapper.Render(m.msgInput.View()) + "\n"
 
 	isFifo := strings.HasSuffix(m.queueURL, ".fifo")
 	var metaContent string
@@ -367,7 +396,7 @@ func (m monitorModel) View() string {
 		msgBox = focusedStyle.Render(msgContent)
 	}
 
-	// 3. SYSTEM ACTIVITY & TRACKING FOOTER
+	// 3. SYSTEM LOG ACTIVITY FOOTER
 	var statusLine string
 	if m.loading {
 		statusLine = fmt.Sprintf("\n⚙️ Processing %s\n", m.spinner.View())
@@ -382,7 +411,7 @@ func (m monitorModel) View() string {
 		}
 	}
 
-	navigationHelp := "\n" + shortcutHelpStyle.Render("🔄 [Shift+Tab] Switch Window  •  [Ctrl+Shift+C] Clear Msg Block  •  [Ctrl+g] Navigate Input Boxes  •  [Tab] Shift Fields")
+	navigationHelp := "\n" + shortcutHelpStyle.Render("⌨️ Navigation: [i] Type Payload  •  [Tab] Shift Fields  •  [F5] Send Message  •  [Esc] Normal Dashboard View")
 
 	return docStyle.Render(lipgloss.JoinVertical(lipgloss.Top, dashBox, "---", msgBox, statusLine, navigationHelp))
 }
