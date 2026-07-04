@@ -44,6 +44,9 @@ type monitorModel struct {
 	metrics     queueMetrics
 	backToStack bool
 
+	// Help View Toggle
+	showHelpOverlay bool
+
 	// Notifications & Animation
 	notifications []string
 	loading       bool
@@ -58,7 +61,7 @@ type monitorModel struct {
 
 func initialMonitorModel(url string, client *sqs.Client, profile string) monitorModel {
 	ta := textarea.New()
-	ta.Placeholder = "Type message payload here... (Press Enter for a new line)"
+	ta.Placeholder = "Type message payload here... (Press Enter for a new line)\nWhen done, press ESC to exit typing mode."
 	ta.CharLimit = 4096
 	ta.SetWidth(65)
 	ta.SetHeight(5)
@@ -79,15 +82,16 @@ func initialMonitorModel(url string, client *sqs.Client, profile string) monitor
 	s.Style = lipgloss.NewStyle().Foreground(lipgloss.Color("205"))
 
 	return monitorModel{
-		queueURL:      url,
-		sqsClient:     client,
-		profile:       profile,
-		focusedPane:   focusMonitor,
-		msgInput:      ta,
-		groupIdInput:  gID,
-		dedupIdInput:  dID,
-		spinner:       s,
-		notifications: []string{"System initialized. Monitoring active."},
+		queueURL:        url,
+		sqsClient:       client,
+		profile:         profile,
+		focusedPane:     focusMonitor,
+		msgInput:        ta,
+		groupIdInput:    gID,
+		dedupIdInput:    dID,
+		spinner:         s,
+		notifications:   []string{"System initialized. Monitoring active."},
+		showHelpOverlay: false,
 	}
 }
 
@@ -124,10 +128,13 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 		}
 
 	case tea.KeyMsg:
-		// 1. GLOBAL OVERRIDES FOR ESCAPING ACTIVE TYPING FIELDS
+		// 1. ESCAPE HATCH: Always strips focus from text windows and drops back to Dashboard
 		if msg.String() == "esc" {
+			if m.showHelpOverlay {
+				m.showHelpOverlay = false
+				return m, nil
+			}
 			if m.focusedPane != focusMonitor {
-				// Blur all active fields and return safely to dashboard level
 				m.focusedPane = focusMonitor
 				m.msgInput.Blur()
 				m.groupIdInput.Blur()
@@ -138,9 +145,20 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 			return m, nil
 		}
 
-		// 2. DASHBOARD VIEW CONTROLS (Only fires when metrics are active)
+		// Close help map via simple keystrokes if opened
+		if m.showHelpOverlay {
+			if msg.String() == "?" || msg.String() == "q" {
+				m.showHelpOverlay = false
+				return m, nil
+			}
+		}
+
+		// 2. DASHBOARD ACTIVE ACTIONS (Fires only when browsing the stats dashboard)
 		if m.focusedPane == focusMonitor {
 			switch msg.String() {
+			case "?":
+				m.showHelpOverlay = true
+				return m, nil
 			case "b":
 				m.backToStack = true
 				return m, nil
@@ -151,11 +169,11 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 				m.loading = true
 				m.addNotification("Manual update requested...")
 				return m, tea.Batch(m.spinner.Tick, m.fetchStatsCmd())
-			case "i": // Focus messaging block
+			case "i": // Mode Transition: Insert/Typing Mode
 				m.focusedPane = focusMsgBody
 				m.msgInput.Focus()
 				return m, nil
-			case "g": // Jump directly into structural metadata options block
+			case "g": // Mode Transition: Focus Meta Input Boxes
 				m.focusedPane = focusGroupID
 				m.groupIdInput.Focus()
 				return m, nil
@@ -169,28 +187,7 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 					}
 					return "✅ Queue purge successful!"
 				})
-			}
-		}
-
-		// 3. INTERNAL FORM INPUT NAVIGATION CHANNELS
-		if m.focusedPane != focusMonitor {
-			switch msg.String() {
-			case "tab": // Jump down context pathways sequentially
-				if m.focusedPane == focusMsgBody {
-					m.focusedPane = focusGroupID
-					m.msgInput.Blur()
-					m.groupIdInput.Focus()
-				} else if m.focusedPane == focusGroupID {
-					m.focusedPane = focusDedupID
-					m.groupIdInput.Blur()
-					m.dedupIdInput.Focus()
-				} else if m.focusedPane == focusDedupID {
-					m.focusedPane = focusMsgBody
-					m.dedupIdInput.Blur()
-					m.msgInput.Focus()
-				}
-				return m, nil
-			case "shift+tab": // Dispatch current multi-line string payload bundle
+			case "s": // Safe Send Trigger: Dispatches message only from Dashboard view context
 				textPayload := m.msgInput.Value()
 				if strings.TrimSpace(textPayload) == "" {
 					m.addNotification("警告: Cannot send an empty text message.")
@@ -230,6 +227,27 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 			}
 		}
 
+		// 3. INTERNAL FORM NAVIGATION CHANNELS (Fires only when elements are focused)
+		if m.focusedPane != focusMonitor {
+			switch msg.String() {
+			case "tab": // Cycle through input blocks sequentially
+				if m.focusedPane == focusMsgBody {
+					m.focusedPane = focusGroupID
+					m.msgInput.Blur()
+					m.groupIdInput.Focus()
+				} else if m.focusedPane == focusGroupID {
+					m.focusedPane = focusDedupID
+					m.groupIdInput.Blur()
+					m.dedupIdInput.Focus()
+				} else if m.focusedPane == focusDedupID {
+					m.focusedPane = focusMsgBody
+					m.dedupIdInput.Blur()
+					m.msgInput.Focus()
+				}
+				return m, nil
+			}
+		}
+
 	case string:
 		m.loading = false
 		m.addNotification(msg)
@@ -260,7 +278,7 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 		return m, nil
 	}
 
-	// Dynamic bubble typing tracking loop pipelines
+	// Intercept typing pipelines contextually
 	if m.focusedPane == focusMsgBody {
 		m.msgInput, cmd = m.msgInput.Update(msg)
 		cmds = append(cmds, cmd)
@@ -298,10 +316,29 @@ func (m monitorModel) fetchStatsCmd() tea.Cmd {
 }
 
 func (m monitorModel) View() string {
+	// === OVERLAY HELP WINDOW MODAL ===
+	if m.showHelpOverlay {
+		var h strings.Builder
+		h.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("205")).Bold(true).Render("📖 SQS-TUI COMPREHENSIVE MANUAL") + "\n\n")
+		h.WriteString(lipgloss.NewStyle().Bold(true).Render("🛠️ ACTIONS MODE SHORTCUTS (DASHBOARD ACTIVE)") + "\n")
+		h.WriteString("  [i] Focus Text Area & Enter Input Mode\n")
+		h.WriteString("  [s] Safely Send Built Payload to SQS\n")
+		h.WriteString("  [r] Request Immediate Metric Refreshes\n")
+		h.WriteString("  [p] Purge All Existing Target Messages\n")
+		h.WriteString("  [g] Focus FIFO Group/Deduplication Inputs\n")
+		h.WriteString("  [c] Wipe App Logs Context Clear\n")
+		h.WriteString("  [b] Disconnect & Return to Queue List\n\n")
+		h.WriteString(lipgloss.NewStyle().Bold(true).Render("⌨️ INPUT MODE SHORTCUTS (FIELD SELECTION ACTIVE)") + "\n")
+		h.WriteString("  [Tab] Cycle Focus Forward through Input Elements\n")
+		h.WriteString("  [Esc] Exit Typing Fields & Return to Action Mode\n\n")
+		h.WriteString(shortcutHelpStyle.Render("Press [?] or [Esc] or [q] to close this help guide."))
+		return docStyle.Render(focusedStyle.Render(h.String()))
+	}
+
 	parts := strings.Split(m.queueURL, "/")
 	name := parts[len(parts)-1]
 
-	// 1. DASHBOARD BOX VIEW
+	// 1. DASHBOARD COMPONENT BOX
 	var dashContent string
 	if m.focusedPane == focusMonitor {
 		dashContent += fmt.Sprintf("📊 Monitoring Queue: %s [DASHBOARD VIEW MODE]\n", statusStyle.Render(name))
@@ -312,15 +349,14 @@ func (m monitorModel) View() string {
 	dashContent += fmt.Sprintf("  📥 Messages Available (Visible):  %s\n", successStyle.Render(m.metrics.visible))
 	dashContent += fmt.Sprintf("  ⏳ Messages In-Flight (Processing): %s\n", statusStyle.Render(m.metrics.inFlight))
 	dashContent += fmt.Sprintf("  ⏱️ Messages Delayed:              %s\n\n", m.metrics.delayed)
-	dashContent += fmt.Sprintf("Last Updated: %s\n\n", m.metrics.updatedAt.Format("15:04:05"))
-	dashContent += shortcutHelpStyle.Render("[r] Force Refresh  •  [p] Purge Queue  •  [i] Type Message  •  [g] Focus FIFO Fields  •  [b] Back")
+	dashContent += fmt.Sprintf("Last Updated: %s", m.metrics.updatedAt.Format("15:04:05"))
 
 	dashBox := focusedStyle.Render(dashContent)
 	if m.focusedPane != focusMonitor {
 		dashBox = blurredStyle.Render(dashContent)
 	}
 
-	// 2. STYLED TEXTAREA VIEW
+	// 2. TEXTAREA EDIT COMPONENT BOX
 	headerStyle := lipgloss.NewStyle().Bold(true).MarginBottom(1)
 	textAreaWrapper := lipgloss.NewStyle().MarginTop(1).MarginBottom(1)
 
@@ -355,7 +391,7 @@ func (m monitorModel) View() string {
 		msgBox = focusedStyle.Render(msgContent)
 	}
 
-	// 3. SYSTEM LOG ACTIVITY FOOTER
+	// 3. SYSTEM ACTIVITY ACTIVITY LOG STACK
 	var statusLine string
 	if m.loading {
 		statusLine = fmt.Sprintf("\n⚙️ Processing %s\n", m.spinner.View())
@@ -370,7 +406,32 @@ func (m monitorModel) View() string {
 		}
 	}
 
-	navigationHelp := "\n" + shortcutHelpStyle.Render("⌨️ Navigation: [i] Type Payload  •  [Tab] Shift Fields  •  [Shift+Tab] Send Message  •  [Esc] Normal Dashboard View")
+	// === HIGHLY SPACE-EFFICIENT COMPACT STICKY FOOTER ===
+	modeActionStyle := lipgloss.NewStyle().Background(lipgloss.Color("205")).Foreground(lipgloss.Color("0")).Bold(true).Padding(0, 1)
+	modeInputStyle := lipgloss.NewStyle().Background(lipgloss.Color("82")).Foreground(lipgloss.Color("0")).Bold(true).Padding(0, 1)
+	hintHighlight := lipgloss.NewStyle().Foreground(lipgloss.Color("255")).Bold(true)
 
-	return docStyle.Render(lipgloss.JoinVertical(lipgloss.Top, dashBox, "---", msgBox, statusLine, navigationHelp))
+	var runningFooter string
+	if m.focusedPane == focusMonitor {
+		// Actions / Dashboard view footer context
+		runningFooter = fmt.Sprintf("%s  %s [i] Input Mode  %s [s] Send Msg  %s [r] Refresh  %s [p] Purge  %s [?] Full Manual  %s [b] Back",
+			modeActionStyle.Render(" ACTIONS "),
+			hintHighlight.Render("•"),
+			hintHighlight.Render("•"),
+			hintHighlight.Render("•"),
+			hintHighlight.Render("•"),
+			hintHighlight.Render("•"),
+			hintHighlight.Render("•"),
+		)
+	} else {
+		// Typing / Insert fields focus footer context
+		runningFooter = fmt.Sprintf("%s  %s [Esc] Return to Actions  %s [Tab] Next Field  %s [?] Full Manual",
+			modeInputStyle.Render("  INPUT  "),
+			hintHighlight.Render("•"),
+			hintHighlight.Render("•"),
+			hintHighlight.Render("•"),
+		)
+	}
+
+	return docStyle.Render(lipgloss.JoinVertical(lipgloss.Top, dashBox, "---", msgBox, statusLine, "\n"+runningFooter))
 }
