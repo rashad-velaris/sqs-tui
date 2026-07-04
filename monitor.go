@@ -233,9 +233,6 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 	case string:
 		m.loading = false
 		m.addNotification(msg)
-		if msg == "✅ Dispatched message successfully!" {
-			m.msgInput.SetValue("")
-		}
 		return m, tea.Batch(m.fetchStatsCmd(), delayClearStatus())
 
 	case clearStatusMsg:
