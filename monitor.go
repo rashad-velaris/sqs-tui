@@ -177,6 +177,9 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 				m.focusedPane = focusGroupID
 				m.groupIdInput.Focus()
 				return m, nil
+			case "C":
+				m.msgInput.SetValue("")
+				return m, nil
 			case "p":
 				m.loading = true
 				m.addNotification("Purge execution requested...")
