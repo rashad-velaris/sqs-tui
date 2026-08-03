@@ -1,0 +1,16 @@
+# Compiled binary (built by `go build`)
+/sqs-tui
+
+# Test and coverage output
+*.test
+*.out
+coverage.*
+
+# Local tooling / editor state
+.claude/
+.idea/
+.vscode/
+
+# OS cruft
+.DS_Store
+Thumbs.db
