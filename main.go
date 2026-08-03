@@ -11,7 +11,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-// Global Shared Styles
+// Styles shared across the queue list and monitor views.
 var (
 	docStyle          = lipgloss.NewStyle().Margin(1, 2)
 	statusStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("205")).Bold(true)
@@ -85,10 +85,27 @@ func (m mainModel) View() string {
 	}
 }
 
+const usage = `usage: sqs-tui [aws-profile]
+
+Browse SQS queues, watch their depth, send messages, and purge — in the terminal.
+
+  aws-profile   named AWS profile to use (default: "default")
+
+examples:
+  sqs-tui            # uses the "default" profile
+  sqs-tui staging    # uses the "staging" profile
+`
+
 func main() {
-	profile := "dev"
+	profile := "default"
 	if len(os.Args) > 1 {
-		profile = os.Args[1]
+		switch os.Args[1] {
+		case "-h", "--help", "help":
+			fmt.Print(usage)
+			return
+		default:
+			profile = os.Args[1]
+		}
 	}
 
 	fmt.Printf("Loading AWS profile: %s...\n", profile)
