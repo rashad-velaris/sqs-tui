@@ -34,7 +34,11 @@ type (
 
 type queueMetrics struct {
 	visible, inFlight, delayed string
-	updatedAt                  time.Time
+	// err is non-empty when the attribute fetch failed, so the dashboard can
+	// say so instead of rendering a plausible-looking placeholder (an expired
+	// credential should not look like an empty queue).
+	err       string
+	updatedAt time.Time
 }
 
 type monitorModel struct {
@@ -47,10 +51,20 @@ type monitorModel struct {
 	// Help View Toggle
 	showHelpOverlay bool
 
+	// confirmPurge gates the destructive PurgeQueue call behind an explicit
+	// yes — a purge deletes every message and cannot be undone.
+	confirmPurge bool
+
 	// Notifications & Animation
 	notifications []string
 	loading       bool
 	spinner       spinner.Model
+
+	// pendingManualRefresh marks an [r]-triggered fetch so its completion can
+	// be reported. Tracked as a flag rather than by matching the log's last
+	// line: that comparison rebuilt a timestamp string, so it silently stopped
+	// matching once a second elapsed, and it indexed the log unguarded.
+	pendingManualRefresh bool
 
 	// Inputs & Panes
 	focusedPane  focusArea
@@ -90,7 +104,7 @@ func initialMonitorModel(url string, client *sqs.Client, profile string) monitor
 		groupIdInput:    gID,
 		dedupIdInput:    dID,
 		spinner:         s,
-		notifications:   []string{"System initialized. Monitoring active."},
+		notifications:   []string{"Monitoring started."},
 		showHelpOverlay: false,
 	}
 }
@@ -128,7 +142,27 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 		}
 
 	case tea.KeyMsg:
-		// 1. ESCAPE HATCH: Always strips focus from text windows and drops back to Dashboard
+		// Purge confirmation owns the keyboard while it is up: only an explicit
+		// [y] destroys anything, every other key cancels.
+		if m.confirmPurge {
+			m.confirmPurge = false
+			if msg.String() != "y" {
+				m.addNotification("Purge cancelled.")
+				return m, delayClearStatus()
+			}
+			m.loading = true
+			m.addNotification("Purge execution requested...")
+			return m, tea.Batch(m.spinner.Tick, func() tea.Msg {
+				_, err := m.sqsClient.PurgeQueue(context.Background(), &sqs.PurgeQueueInput{QueueUrl: aws.String(m.queueURL)})
+				if err != nil {
+					return fmt.Sprintf("❌ Purge Failed: %v", err)
+				}
+				return "✅ Queue purge successful!"
+			})
+		}
+
+		// Escape always strips focus from the text fields and drops back to
+		// the dashboard; from the dashboard it leaves the queue.
 		if msg.String() == "esc" {
 			if m.showHelpOverlay {
 				m.showHelpOverlay = false
@@ -145,7 +179,7 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 			return m, nil
 		}
 
-		// Close help map via simple keystrokes if opened
+		// Close the help overlay.
 		if m.showHelpOverlay {
 			if msg.String() == "?" || msg.String() == "q" {
 				m.showHelpOverlay = false
@@ -153,7 +187,7 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 			}
 		}
 
-		// 2. DASHBOARD ACTIVE ACTIONS (Fires only when browsing the stats dashboard)
+		// Dashboard actions — only while the stats pane has focus.
 		if m.focusedPane == focusMonitor {
 			switch msg.String() {
 			case "?":
@@ -167,13 +201,14 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 				return m, nil
 			case "r":
 				m.loading = true
+				m.pendingManualRefresh = true
 				m.addNotification("Manual update requested...")
 				return m, tea.Batch(m.spinner.Tick, m.fetchStatsCmd())
-			case "i": // Mode Transition: Insert/Typing Mode
+			case "i": // enter input mode on the message body
 				m.focusedPane = focusMsgBody
 				m.msgInput.Focus()
 				return m, nil
-			case "g": // Mode Transition: Focus Meta Input Boxes
+			case "g": // jump to the FIFO metadata fields
 				m.focusedPane = focusGroupID
 				m.groupIdInput.Focus()
 				return m, nil
@@ -181,19 +216,14 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 				m.msgInput.SetValue("")
 				return m, nil
 			case "p":
-				m.loading = true
-				m.addNotification("Purge execution requested...")
-				return m, tea.Batch(m.spinner.Tick, func() tea.Msg {
-					_, err := m.sqsClient.PurgeQueue(context.Background(), &sqs.PurgeQueueInput{QueueUrl: aws.String(m.queueURL)})
-					if err != nil {
-						return fmt.Sprintf("❌ Purge Failed: %v", err)
-					}
-					return "✅ Queue purge successful!"
-				})
-			case "s": // Safe Send Trigger: Dispatches message only from Dashboard view context
+				// Ask first — the purge itself runs from the confirmation
+				// handler at the top of this switch.
+				m.confirmPurge = true
+				return m, nil
+			case "s": // send; reachable only from the dashboard, never mid-typing
 				textPayload := m.msgInput.Value()
 				if strings.TrimSpace(textPayload) == "" {
-					m.addNotification("警告: Cannot send an empty text message.")
+					m.addNotification("Warning: cannot send an empty message.")
 					return m, nil
 				}
 
@@ -230,10 +260,10 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 			}
 		}
 
-		// 3. INTERNAL FORM NAVIGATION CHANNELS (Fires only when elements are focused)
+		// Field navigation — only while an input is focused.
 		if m.focusedPane != focusMonitor {
 			switch msg.String() {
-			case "tab": // Cycle through input blocks sequentially
+			case "tab": // cycle forward through the inputs
 				if m.focusedPane == focusMsgBody {
 					m.focusedPane = focusGroupID
 					m.msgInput.Blur()
@@ -273,15 +303,22 @@ func (m monitorModel) Update(msg tea.Msg) (monitorModel, tea.Cmd) {
 
 	case queueMetrics:
 		m.metrics = msg
-		if m.loading && m.notifications[len(m.notifications)-1] == fmt.Sprintf("[%s] Manual update requested...", time.Now().Format("15:04:05")) {
+		// Only an [r]-triggered fetch reports back; the 2s auto-refresh stays
+		// silent so a persistent failure cannot spam the log.
+		if m.pendingManualRefresh {
+			m.pendingManualRefresh = false
 			m.loading = false
-			m.addNotification("📊 Queue metrics updated.")
+			if msg.err != "" {
+				m.addNotification("❌ Metrics fetch failed: " + msg.err)
+			} else {
+				m.addNotification("📊 Queue metrics updated.")
+			}
 			return m, delayClearStatus()
 		}
 		return m, nil
 	}
 
-	// Intercept typing pipelines contextually
+	// Route keystrokes to whichever input is focused.
 	if m.focusedPane == focusMsgBody {
 		m.msgInput, cmd = m.msgInput.Update(msg)
 		cmds = append(cmds, cmd)
@@ -307,7 +344,7 @@ func (m monitorModel) fetchStatsCmd() tea.Cmd {
 			},
 		})
 		if err != nil {
-			return queueMetrics{visible: "N/A", inFlight: "N/A", delayed: "N/A", updatedAt: time.Now()}
+			return queueMetrics{visible: "—", inFlight: "—", delayed: "—", err: err.Error(), updatedAt: time.Now()}
 		}
 		return queueMetrics{
 			visible:   res.Attributes[string(types.QueueAttributeNameApproximateNumberOfMessages)],
@@ -319,29 +356,43 @@ func (m monitorModel) fetchStatsCmd() tea.Cmd {
 }
 
 func (m monitorModel) View() string {
-	// === OVERLAY HELP WINDOW MODAL ===
+	// Purge confirmation takes the screen — a destructive, irreversible action
+	// should never be one unnoticed keystroke away.
+	if m.confirmPurge {
+		parts := strings.Split(m.queueURL, "/")
+		name := parts[len(parts)-1]
+		warn := lipgloss.NewStyle().Foreground(lipgloss.Color("196")).Bold(true)
+		var c strings.Builder
+		c.WriteString(warn.Render("⚠  Purge ALL messages from "+statusStyle.Render(name)+"?") + "\n\n")
+		c.WriteString("This deletes every message in the queue and cannot be undone.\n")
+		c.WriteString(shortcutHelpStyle.Render("SQS may take up to 60 seconds to complete a purge.") + "\n\n")
+		c.WriteString(warn.Render("[y]") + " Purge   " + shortcutHelpStyle.Render("[n/esc/any] Cancel"))
+		return docStyle.Render(focusedStyle.Render(c.String()))
+	}
+
+	// Help overlay.
 	if m.showHelpOverlay {
 		var h strings.Builder
-		h.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("205")).Bold(true).Render("📖 SQS-TUI COMPREHENSIVE MANUAL") + "\n\n")
-		h.WriteString(lipgloss.NewStyle().Bold(true).Render("🛠️ ACTIONS MODE SHORTCUTS (DASHBOARD ACTIVE)") + "\n")
-		h.WriteString("  [i] Focus Text Area & Enter Input Mode\n")
-		h.WriteString("  [s] Safely Send Built Payload to SQS\n")
-		h.WriteString("  [r] Request Immediate Metric Refreshes\n")
-		h.WriteString("  [p] Purge All Existing Target Messages\n")
-		h.WriteString("  [g] Focus FIFO Group/Deduplication Inputs\n")
-		h.WriteString("  [c] Wipe App Logs Context Clear\n")
-		h.WriteString("  [b] Disconnect & Return to Queue List\n\n")
-		h.WriteString(lipgloss.NewStyle().Bold(true).Render("⌨️ INPUT MODE SHORTCUTS (FIELD SELECTION ACTIVE)") + "\n")
-		h.WriteString("  [Tab] Cycle Focus Forward through Input Elements\n")
-		h.WriteString("  [Esc] Exit Typing Fields & Return to Action Mode\n\n")
-		h.WriteString(shortcutHelpStyle.Render("Press [?] or [Esc] or [q] to close this help guide."))
+		h.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("205")).Bold(true).Render("📖 sqs-tui — shortcuts") + "\n\n")
+		h.WriteString(lipgloss.NewStyle().Bold(true).Render("🛠️ Actions mode (dashboard focused)") + "\n")
+		h.WriteString("  [i] Write a message\n")
+		h.WriteString("  [s] Send the message\n")
+		h.WriteString("  [r] Refresh metrics now\n")
+		h.WriteString("  [p] Purge every message in the queue (asks to confirm)\n")
+		h.WriteString("  [g] Edit the FIFO group / deduplication IDs\n")
+		h.WriteString("  [C] Clear the message body   [c] Clear the activity log\n")
+		h.WriteString("  [b] Back to the queue list\n\n")
+		h.WriteString(lipgloss.NewStyle().Bold(true).Render("⌨️ Input mode (a field is focused)") + "\n")
+		h.WriteString("  [Tab] Next field\n")
+		h.WriteString("  [Esc] Back to actions mode\n\n")
+		h.WriteString(shortcutHelpStyle.Render("[?] / [Esc] / [q] to close"))
 		return docStyle.Render(focusedStyle.Render(h.String()))
 	}
 
 	parts := strings.Split(m.queueURL, "/")
 	name := parts[len(parts)-1]
 
-	// 1. DASHBOARD COMPONENT BOX
+	// Dashboard: queue identity and depth.
 	var dashContent string
 	if m.focusedPane == focusMonitor {
 		dashContent += fmt.Sprintf("📊 Monitoring Queue: %s [DASHBOARD VIEW MODE]\n", statusStyle.Render(name))
@@ -352,6 +403,12 @@ func (m monitorModel) View() string {
 	dashContent += fmt.Sprintf("  📥 Messages Available (Visible):  %s\n", successStyle.Render(m.metrics.visible))
 	dashContent += fmt.Sprintf("  ⏳ Messages In-Flight (Processing): %s\n", statusStyle.Render(m.metrics.inFlight))
 	dashContent += fmt.Sprintf("  ⏱️ Messages Delayed:              %s\n\n", m.metrics.delayed)
+	if m.metrics.err != "" {
+		// Say the fetch failed rather than letting placeholder counts read as
+		// a healthy, empty queue.
+		dashContent += lipgloss.NewStyle().Foreground(lipgloss.Color("196")).
+			Render("⚠ metrics unavailable: "+m.metrics.err) + "\n\n"
+	}
 	dashContent += fmt.Sprintf("Last Updated: %s", m.metrics.updatedAt.Format("15:04:05"))
 
 	dashBox := focusedStyle.Render(dashContent)
@@ -359,7 +416,7 @@ func (m monitorModel) View() string {
 		dashBox = blurredStyle.Render(dashContent)
 	}
 
-	// 2. TEXTAREA EDIT COMPONENT BOX
+	// Message composer, with FIFO fields when the queue is FIFO.
 	headerStyle := lipgloss.NewStyle().Bold(true).MarginBottom(1)
 	textAreaWrapper := lipgloss.NewStyle().MarginTop(1).MarginBottom(1)
 
@@ -394,7 +451,7 @@ func (m monitorModel) View() string {
 		msgBox = focusedStyle.Render(msgContent)
 	}
 
-	// 3. SYSTEM ACTIVITY ACTIVITY LOG STACK
+	// Activity log.
 	var statusLine string
 	if m.loading {
 		statusLine = fmt.Sprintf("\n⚙️ Processing %s\n", m.spinner.View())
@@ -409,7 +466,7 @@ func (m monitorModel) View() string {
 		}
 	}
 
-	// === HIGHLY SPACE-EFFICIENT COMPACT STICKY FOOTER ===
+	// Mode-aware footer.
 	modeActionStyle := lipgloss.NewStyle().Background(lipgloss.Color("205")).Foreground(lipgloss.Color("0")).Bold(true).Padding(0, 1)
 	modeInputStyle := lipgloss.NewStyle().Background(lipgloss.Color("82")).Foreground(lipgloss.Color("0")).Bold(true).Padding(0, 1)
 	hintHighlight := lipgloss.NewStyle().Foreground(lipgloss.Color("255")).Bold(true)
